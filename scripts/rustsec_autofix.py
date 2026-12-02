@@ -4,16 +4,21 @@
 
 Usage: ``rustsec_autofix.py <out_dir>``
 
-It runs ``cargo audit`` on ``Cargo.lock``, then ``cargo update -p <crate>@<version>`` for
-every vulnerable or yanked crate, then audits again. Renovate cannot do this: its OSV
-alerts cover direct dependencies only, so a crate that only the lockfile pins waits for
-the weekly lockFileMaintenance. A yank matters because ``deny.toml`` sets
-``yanked = "deny"``, so one yank turns every PR red. ``fuzz/Cargo.lock`` is gitignored,
-so it is out of scope.
+It runs ``cargo audit`` on ``Cargo.lock``, then
+``cargo update -p <crate>@<version> --recursive`` for every vulnerable or yanked crate,
+then audits again. Renovate cannot do this: its OSV alerts cover direct dependencies only,
+so a crate that only the lockfile pins waits for the weekly lockFileMaintenance. A yank
+matters because ``deny.toml`` sets ``yanked = "deny"``, so one yank turns every PR red.
+``fuzz/Cargo.lock`` is gitignored, so it is out of scope.
+
+``--recursive`` is required. Without it, cargo does not select a fixed version that needs a
+newer locked dependency, and it still exits 0 (scratchsmith hit this with url 2.5.9 and
+form_urlencoded 1.2.3).
 
 ``cargo update -p`` stays inside the semver ranges that the manifests allow, so it never
-edits a ``Cargo.toml``. An advisory whose fix needs a manifest change stays unfixed and is
-reported, never forced.
+edits a ``Cargo.toml``. Everything that the second audit finds is reported, never forced:
+an advisory whose fix needs a manifest change, a yank with no newer release in range, and
+anything that the update itself brought in.
 
 Writes into ``<out_dir>``: ``body.md`` (the PR body) and ``summary.json``
 (``{"fixed": [...], "remaining": [...]}``). A yank shows as ``yanked:<crate>@<version>``.
@@ -27,6 +32,7 @@ import json
 import pathlib
 import subprocess
 import sys
+import time
 import tomllib
 from typing import NoReturn
 
@@ -41,19 +47,26 @@ def die(msg: str) -> NoReturn:
 def audit() -> list[dict]:
     """The vulnerabilities and yanked crates of the lockfile. Unmaintained is ignored."""
     # cargo audit exits 1 when it finds something, so the exit code is no error signal.
-    # A run that produced no JSON is one.
-    proc = subprocess.run(
-        ["cargo", "audit", "--json", "--file", str(LOCKFILE)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    try:
-        report = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        die(f"cargo audit on {LOCKFILE} gave no JSON:\n{proc.stderr}")
-    # A yanked entry has the same `package` shape, with `advisory: null`.
-    return report["vulnerabilities"]["list"] + report["warnings"].get("yanked", [])
+    # A run that produced no JSON is one. The advisory-db fetch fails now and then, so
+    # retry once before a scheduled run fails over it.
+    stderr = ""
+    for attempt in (1, 2):
+        proc = subprocess.run(
+            ["cargo", "audit", "--json", "--file", str(LOCKFILE)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        try:
+            report = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            stderr = proc.stderr
+            if attempt == 1:
+                time.sleep(30)
+            continue
+        # A yanked entry has the same `package` shape, with `advisory: null`.
+        return report["vulnerabilities"]["list"] + report["warnings"].get("yanked", [])
+    die(f"cargo audit on {LOCKFILE} gave no JSON:\n{stderr}")
 
 
 def ident(v: dict) -> str:
@@ -67,9 +80,22 @@ def is_yank(r: dict) -> bool:
     return r["id"].startswith("yanked:")
 
 
-def locked_versions(name: str) -> list[str]:
+def locked() -> set[tuple[str, str]]:
+    """The (name, version) pairs that the lockfile holds now."""
     lock = tomllib.loads(LOCKFILE.read_text())
-    return sorted({p["version"] for p in lock.get("package", []) if p["name"] == name})
+    return {(p["name"], p["version"]) for p in lock.get("package", [])}
+
+
+def locked_versions(name: str) -> list[str]:
+    return sorted({version for n, version in locked() if n == name})
+
+
+def row(v: dict) -> dict:
+    return {
+        "id": ident(v),
+        "crate": v["package"]["name"],
+        "from": v["package"]["version"],
+    }
 
 
 def main() -> None:
@@ -80,40 +106,43 @@ def main() -> None:
 
     original = LOCKFILE.read_text()
     before = audit()
-    for name, version in sorted(
+    for pkg in sorted(
         {(v["package"]["name"], v["package"]["version"]) for v in before}
     ):
-        spec = f"{name}@{version}"
+        spec = f"{pkg[0]}@{pkg[1]}"
+        # A recursive update of an earlier crate can move this one too. cargo then finds
+        # no package that matches the spec and fails, though nothing is wrong, so skip it.
+        if pkg not in locked():
+            print(f"{spec} already moved with an earlier update")
+            continue
         upd = subprocess.run(
-            ["cargo", "update", "-p", spec],
+            ["cargo", "update", "-p", spec, "--recursive"],
             capture_output=True,
             text=True,
             check=False,
         )
         if upd.returncode != 0:
-            print(f"::warning::cargo update -p {spec} failed:\n{upd.stderr}")
-    after_ids = {ident(v) for v in audit()}
-
+            print(
+                f"::warning::cargo update -p {spec} --recursive failed:\n{upd.stderr}"
+            )
+    # Everything that the second audit finds is remaining, including an advisory that the
+    # update brought in. A subtraction from the first audit would drop that one.
+    after = audit()
+    remaining = [row(v) for v in after]
+    after_ids = {ident(v) for v in after}
     fixed: list[dict] = []
-    remaining: list[dict] = []
     for v in before:
-        row = {
-            "id": ident(v),
-            "crate": v["package"]["name"],
-            "from": v["package"]["version"],
-        }
-        if row["id"] in after_ids:
-            remaining.append(row)
-        else:
-            row["to"] = ", ".join(locked_versions(row["crate"]))
-            fixed.append(row)
+        if ident(v) not in after_ids:
+            r = row(v)
+            r["to"] = ", ".join(locked_versions(r["crate"]))
+            fixed.append(r)
 
     lines = [
         (
-            "Automated by `rustsec-autofix.yml`. It ran `cargo update -p <crate>@<version>` for "
-            "each RustSec advisory and yanked crate in `Cargo.lock`. Only the lockfile changed: "
-            "no `Cargo.toml` edits, and every update stays within the semver ranges that the "
-            "manifests allow."
+            "Automated by `rustsec-autofix.yml`. It ran `cargo update -p <crate>@<version> "
+            "--recursive` for each RustSec advisory and yanked crate in `Cargo.lock`, so the "
+            "crate's own dependencies can move too. Only the lockfile changed: no `Cargo.toml` "
+            "edits, and every update stays within the semver ranges that the manifests allow."
         ),
         "",
         "| Advisory | Crate | From | To |",
@@ -129,8 +158,8 @@ def main() -> None:
         lines += [
             "",
             (
-                "Not fixable from the lockfile (needs a manifest change, or no newer "
-                "release is in range):"
+                "Still in the lockfile after the update (needs a manifest change, no newer "
+                "release is in range, or the update brought it in):"
             ),
             "",
         ]

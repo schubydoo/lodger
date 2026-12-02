@@ -52,6 +52,8 @@ jobs:
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Full history: the ownership check walks the autofix branch back to main.
+          fetch-depth: 0
           persist-credentials: false
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
@@ -64,16 +66,33 @@ jobs:
         run: |
           set -euo pipefail
           branch="rustsec-autofix"
-          existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head "$branch" --json number --jq '.[0].number // empty')"
+          bot="lodger-ci[bot]@users.noreply.github.com"
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          # `--head` matches the branch name only, so a fork PR from a branch with the same
+          # name also matches. Keep only this repository's PR, and address it by number from
+          # here on, never by branch name.
+          existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head "$branch" \
+            --json number,isCrossRepository --jq 'map(select(.isCrossRepository | not)) | .[0].number // empty')"
+          # Each run rebuilds the branch from main, so a force push or a close discards a
+          # commit that a person added, for example the manifest fix that a failed run asks
+          # for. Leave the branch alone unless every non-merge commit is the bot's.
+          owned=true
+          if git fetch -q "$remote" "$branch" 2>/dev/null; then
+            if git log --no-merges --format=%ae "HEAD..FETCH_HEAD" | grep -qvxF "$bot"; then
+              owned=false
+              echo "::warning::$branch has commits that rustsec-autofix.yml did not write. The job leaves it alone."
+            fi
+          fi
           if git diff --quiet -- Cargo.lock; then
             echo "The lockfile has no advisory or yank that a lockfile update can fix."
             # An open PR means that main got the fix another way, for example a manual update.
-            if [ -n "$existing" ]; then
+            if [ -n "$existing" ] && [ "$owned" = true ]; then
               gh pr close --repo "$GITHUB_REPOSITORY" "$existing" --delete-branch \
                 --comment "Closed by rustsec-autofix.yml: \`main\` no longer has a fixable advisory or yank."
             fi
             exit 0
           fi
+          if [ "$owned" = false ]; then exit 0; fi
           # The script writes a fragment only for a fixed advisory. A yank alone is no
           # security fix, so it is internal and gets the no-changelog label instead.
           if [ -n "$(git status --porcelain -- .changeset/)" ]; then
@@ -84,33 +103,37 @@ jobs:
             fragment=false
           fi
           git config user.name "lodger-ci[bot]"
-          git config user.email "lodger-ci[bot]@users.noreply.github.com"
+          git config user.email "$bot"
           git checkout -B "$branch"
           git add Cargo.lock
           # The script's fragment is the only new file under .changeset/. Without one, the
           # directory can be absent, and `git add` of a missing path fails.
           if [ "$fragment" = true ]; then git add .changeset/; fi
           git commit -m "$title"
-          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${branch}"
+          git push --force "$remote" "HEAD:${branch}"
           if [ -z "$existing" ]; then
-            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
-              --title "$title" --body-file "$RUNNER_TEMP/rustsec/body.md"
+            url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+              --title "$title" --body-file "$RUNNER_TEMP/rustsec/body.md")"
+            pr="${url##*/}"
           else
-            gh pr edit --repo "$GITHUB_REPOSITORY" "$existing" \
+            pr="$existing"
+            gh pr edit --repo "$GITHUB_REPOSITORY" "$pr" \
               --title "$title" --body-file "$RUNNER_TEMP/rustsec/body.md"
           fi
           # The changeset check wants a fragment or the label. A label failure must not stop
           # the step, because the next step must still report what remains.
           if [ "$fragment" = true ]; then
-            gh pr edit --repo "$GITHUB_REPOSITORY" "$branch" --remove-label no-changelog || true
+            gh pr edit --repo "$GITHUB_REPOSITORY" "$pr" --remove-label no-changelog || true
           else
-            gh pr edit --repo "$GITHUB_REPOSITORY" "$branch" --add-label no-changelog || true
+            gh pr edit --repo "$GITHUB_REPOSITORY" "$pr" --add-label no-changelog || true
           fi
-      - name: Fail on advisories or yanks that a lockfile update cannot fix
+      - name: Fail on advisories or yanks still in the lockfile
+        # Report also when the PR step failed: a person must see this list.
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           remaining="$(jq -r '.remaining | join(", ")' "$RUNNER_TEMP/rustsec/summary.json")"
           if [ -n "$remaining" ]; then
-            echo "::error::not fixable from the lockfile (needs a Cargo.toml change, or no newer release is in range): $remaining"
+            echo "::error::still in the lockfile after cargo update (needs a Cargo.toml change, no newer release is in range, or the update brought it in): $remaining"
             exit 1
           fi
