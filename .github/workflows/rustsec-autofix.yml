@@ -1,7 +1,9 @@
 name: RustSec lockfile autofix
 
-# Daily: audit Cargo.lock against RustSec, and open a PR that updates each vulnerable
-# crate within its semver range (scripts/rustsec_autofix.py).
+# Every 6 hours: audit Cargo.lock against RustSec, and open a PR that updates each
+# vulnerable or yanked crate within its semver range (scripts/rustsec_autofix.py).
+# deny.toml denies yanked crates, so a yank turns every PR red (sha2 0.11.2,
+# pin-project-lite 0.2.18). The short interval keeps that red time short.
 #
 # Renovate cannot cover this. Its OSV alerts see direct dependencies only, so a crate that
 # only the lockfile pins (rustls through tokio-rustls, RUSTSEC-2026-0346 to 0349) waits for
@@ -13,7 +15,7 @@ name: RustSec lockfile autofix
 # scheduled-run failure notice reaches a person.
 on:
   schedule:
-    - cron: "47 5 * * *"
+    - cron: "47 5,11,17,23 * * *"
   workflow_dispatch:
 
 permissions:
@@ -25,7 +27,7 @@ concurrency:
 
 jobs:
   autofix:
-    name: Fix RustSec advisories in the lockfile
+    name: Fix RustSec advisories and yanked crates in the lockfile
     # A workflow_dispatch from another ref must not run this job, which can write.
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
@@ -64,20 +66,30 @@ jobs:
           branch="rustsec-autofix"
           existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head "$branch" --json number --jq '.[0].number // empty')"
           if git diff --quiet -- Cargo.lock; then
-            echo "The lockfile has no advisory that a lockfile update can fix."
+            echo "The lockfile has no advisory or yank that a lockfile update can fix."
             # An open PR means that main got the fix another way, for example a manual update.
             if [ -n "$existing" ]; then
               gh pr close --repo "$GITHUB_REPOSITORY" "$existing" --delete-branch \
-                --comment "Closed by rustsec-autofix.yml: \`main\` no longer has a fixable advisory."
+                --comment "Closed by rustsec-autofix.yml: \`main\` no longer has a fixable advisory or yank."
             fi
             exit 0
           fi
-          title="fix(deps): update crates for RustSec advisories"
+          # The script writes a fragment only for a fixed advisory. A yank alone is no
+          # security fix, so it is internal and gets the no-changelog label instead.
+          if [ -n "$(git status --porcelain -- .changeset/)" ]; then
+            title="fix(deps): update crates for RustSec advisories"
+            fragment=true
+          else
+            title="chore(deps): update yanked crates in the lockfile"
+            fragment=false
+          fi
           git config user.name "lodger-ci[bot]"
           git config user.email "lodger-ci[bot]@users.noreply.github.com"
           git checkout -B "$branch"
-          # The script's fragment is the only new file under .changeset/.
-          git add Cargo.lock .changeset/
+          git add Cargo.lock
+          # The script's fragment is the only new file under .changeset/. Without one, the
+          # directory can be absent, and `git add` of a missing path fails.
+          if [ "$fragment" = true ]; then git add .changeset/; fi
           git commit -m "$title"
           git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${branch}"
           if [ -z "$existing" ]; then
@@ -87,11 +99,18 @@ jobs:
             gh pr edit --repo "$GITHUB_REPOSITORY" "$existing" \
               --title "$title" --body-file "$RUNNER_TEMP/rustsec/body.md"
           fi
-      - name: Fail on advisories that need a manifest change
+          # The changeset check wants a fragment or the label. A label failure must not stop
+          # the step, because the next step must still report what remains.
+          if [ "$fragment" = true ]; then
+            gh pr edit --repo "$GITHUB_REPOSITORY" "$branch" --remove-label no-changelog || true
+          else
+            gh pr edit --repo "$GITHUB_REPOSITORY" "$branch" --add-label no-changelog || true
+          fi
+      - name: Fail on advisories or yanks that a lockfile update cannot fix
         run: |
           set -euo pipefail
           remaining="$(jq -r '.remaining | join(", ")' "$RUNNER_TEMP/rustsec/summary.json")"
           if [ -n "$remaining" ]; then
-            echo "::error::not fixable from the lockfile, needs a Cargo.toml change: $remaining"
+            echo "::error::not fixable from the lockfile (needs a Cargo.toml change, or no newer release is in range): $remaining"
             exit 1
           fi
