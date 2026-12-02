@@ -94,7 +94,11 @@ jobs:
             fi
             exit 0
           fi
-          if [ "$owned" = false ]; then exit 0; fi
+          # A green run would hide the fix that waits. Fail, so that the notice reaches a person.
+          if [ "$owned" = false ]; then
+            echo "::error::$branch has commits that rustsec-autofix.yml did not write, so the job did not push this fix. Merge the PR or delete the branch."
+            exit 1
+          fi
           # The script writes a fragment only for a fixed advisory. A yank alone is no
           # security fix, so it is internal and gets the no-changelog label instead.
           if [ -n "$(git status --porcelain -- .changeset/)" ]; then
