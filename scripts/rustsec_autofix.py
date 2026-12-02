@@ -5,8 +5,8 @@
 Usage: ``rustsec_autofix.py <out_dir>``
 
 It runs ``cargo audit`` on ``Cargo.lock``, then
-``cargo update -p <crate>@<version> --recursive`` for every vulnerable or yanked crate,
-then audits again. Renovate cannot do this: its OSV alerts cover direct dependencies only,
+``cargo update -p <crate>@<version> --recursive`` for every vulnerable, unsound, or
+yanked crate, then audits again. Renovate cannot do this: its OSV alerts cover direct dependencies only,
 so a crate that only the lockfile pins waits for the weekly lockFileMaintenance. A yank
 matters because ``deny.toml`` sets ``yanked = "deny"``, so one yank turns every PR red.
 ``fuzz/Cargo.lock`` is gitignored, so it is out of scope.
@@ -45,7 +45,7 @@ def die(msg: str) -> NoReturn:
 
 
 def audit() -> list[dict]:
-    """The vulnerabilities and yanked crates of the lockfile. Unmaintained is ignored."""
+    """The vulnerable, unsound, and yanked crates of the lockfile. Unmaintained is ignored."""
     # cargo audit exits 1 when it finds something, so the exit code is no error signal.
     # A run that produced no JSON is one. The advisory-db fetch fails now and then, so
     # retry once before a scheduled run fails over it.
@@ -64,8 +64,14 @@ def audit() -> list[dict]:
             if attempt == 1:
                 time.sleep(30)
             continue
-        # A yanked entry has the same `package` shape, with `advisory: null`.
-        return report["vulnerabilities"]["list"] + report["warnings"].get("yanked", [])
+        # A yanked entry has the same `package` shape, with `advisory: null`. An unsound
+        # entry has an advisory (deny.toml fails on it: `unsound = "all"`).
+        warnings = report["warnings"]
+        return (
+            report["vulnerabilities"]["list"]
+            + warnings.get("unsound", [])
+            + warnings.get("yanked", [])
+        )
     die(f"cargo audit on {LOCKFILE} gave no JSON:\n{stderr}")
 
 
@@ -86,8 +92,13 @@ def locked() -> set[tuple[str, str]]:
     return {(p["name"], p["version"]) for p in lock.get("package", [])}
 
 
-def locked_versions(name: str) -> list[str]:
-    return sorted({version for n, version in locked() if n == name})
+def new_versions(
+    before: set[tuple[str, str]], after: set[tuple[str, str]], name: str
+) -> str:
+    """The versions of `name` that the update added, or "removed" if it added none."""
+    # Another locked major of the same crate (base64 0.22 and 0.23) is not what it moved to.
+    added = sorted(v for n, v in after - before if n == name)
+    return ", ".join(added) or "removed"
 
 
 def row(v: dict) -> dict:
@@ -106,6 +117,7 @@ def main() -> None:
 
     original = LOCKFILE.read_text()
     before = audit()
+    locked_before = locked()
     for pkg in sorted(
         {(v["package"]["name"], v["package"]["version"]) for v in before}
     ):
@@ -130,11 +142,12 @@ def main() -> None:
     after = audit()
     remaining = [row(v) for v in after]
     after_ids = {ident(v) for v in after}
+    locked_after = locked()
     fixed: list[dict] = []
     for v in before:
         if ident(v) not in after_ids:
             r = row(v)
-            r["to"] = ", ".join(locked_versions(r["crate"]))
+            r["to"] = new_versions(locked_before, locked_after, r["crate"])
             fixed.append(r)
 
     lines = [
@@ -182,7 +195,7 @@ def main() -> None:
         # scripts/lint_changesets.sh allows a one-line body only.
         (CHANGESETS / f"{ids[0].lower()}.md").write_text(
             "---\ndefault: security\n---\n\n"
-            f"The lockfile moves to {', '.join(crates)}, which fixes {', '.join(ids)}.\n"
+            f"A lockfile update ({', '.join(crates)}) fixes {', '.join(ids)}.\n"
         )
 
     summary = {

@@ -4,6 +4,9 @@
 [advisories]
 version = 2
 yanked = "deny"
+# The default fails only on an unsound direct dependency. rustsec-autofix.yml updates
+# every unsound crate, so both must agree on which ones count.
+unsound = "all"
 
 [bans]
 multiple-versions = "warn"
