@@ -1,19 +1,23 @@
 name: RustSec lockfile autofix
 
-# Daily: audit Cargo.lock against RustSec, and open a PR that updates each vulnerable
-# crate within its semver range (scripts/rustsec_autofix.py).
+# Every 6 hours: audit Cargo.lock against RustSec, and open a PR that updates each
+# vulnerable, unsound, or yanked crate within its semver range
+# (scripts/rustsec_autofix.py).
+# deny.toml denies yanked crates, so a yank turns every PR red (sha2 0.11.2,
+# pin-project-lite 0.2.18). The short interval keeps that red time short.
 #
 # Renovate cannot cover this. Its OSV alerts see direct dependencies only, so a crate that
 # only the lockfile pins (rustls through tokio-rustls, RUSTSEC-2026-0346 to 0349) waits for
 # the weekly lockFileMaintenance, with `audit · deny` red on every PR until then.
 #
-# The PR does not auto-merge. A person merges it.
+# The PR auto-merges (squash) once every required check passes. It changes only the
+# lockfile, within the semver ranges, and the main ruleset needs no approval.
 #
 # An advisory that needs a Cargo.toml change is never forced. The run fails instead, so the
 # scheduled-run failure notice reaches a person.
 on:
   schedule:
-    - cron: "47 5 * * *"
+    - cron: "47 5,11,17,23 * * *"
   workflow_dispatch:
 
 permissions:
@@ -25,7 +29,7 @@ concurrency:
 
 jobs:
   autofix:
-    name: Fix RustSec advisories in the lockfile
+    name: Fix RustSec advisories and yanked crates in the lockfile
     # A workflow_dispatch from another ref must not run this job, which can write.
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
@@ -50,6 +54,8 @@ jobs:
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Full history: the ownership check walks the autofix branch back to main.
+          fetch-depth: 0
           persist-credentials: false
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
@@ -62,36 +68,107 @@ jobs:
         run: |
           set -euo pipefail
           branch="rustsec-autofix"
-          existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head "$branch" --json number --jq '.[0].number // empty')"
+          bot="lodger-ci[bot]@users.noreply.github.com"
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          # `--head` matches the branch name only, so a fork PR from a branch with the same
+          # name also matches. Keep only this repository's PR, and address it by number from
+          # here on, never by branch name.
+          existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head "$branch" \
+            --json number,isCrossRepository --jq 'map(select(.isCrossRepository | not)) | .[0].number // empty')"
+          # Each run rebuilds the branch from main, so a force push or a close discards a
+          # commit that a person added, for example the manifest fix that a failed run asks
+          # for. Leave the branch alone unless every non-merge commit is the bot's.
+          # A failed lookup must stop the step, not read as "no branch". `ls-remote
+          # --exit-code` exits 2 only for a missing ref. The lease makes the push fail if a
+          # person pushes after this check.
+          owned=true
+          remote_head=""
+          lease="${branch}:"
+          rc=0
+          git ls-remote --exit-code --heads "$remote" "$branch" >/dev/null || rc=$?
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then
+            echo "::error::git ls-remote for $branch failed (exit $rc)."
+            exit 1
+          fi
+          if [ "$rc" -eq 0 ]; then
+            git fetch -q "$remote" "$branch"
+            remote_head="$(git rev-parse FETCH_HEAD)"
+            lease="${branch}:${remote_head}"
+            if git log --no-merges --format=%ae "HEAD..FETCH_HEAD" | grep -qvxF "$bot"; then
+              owned=false
+              echo "::warning::$branch has commits that rustsec-autofix.yml did not write. The job leaves it alone."
+            fi
+          fi
           if git diff --quiet -- Cargo.lock; then
-            echo "The lockfile has no advisory that a lockfile update can fix."
+            echo "The lockfile has no advisory or yank that a lockfile update can fix."
             # An open PR means that main got the fix another way, for example a manual update.
-            if [ -n "$existing" ]; then
+            if [ -n "$existing" ] && [ "$owned" = true ]; then
               gh pr close --repo "$GITHUB_REPOSITORY" "$existing" --delete-branch \
-                --comment "Closed by rustsec-autofix.yml: \`main\` no longer has a fixable advisory."
+                --comment "Closed by rustsec-autofix.yml: \`main\` no longer has a fixable advisory or yank."
             fi
             exit 0
           fi
-          title="fix(deps): update crates for RustSec advisories"
-          git config user.name "lodger-ci[bot]"
-          git config user.email "lodger-ci[bot]@users.noreply.github.com"
-          git checkout -B "$branch"
-          # The script's fragment is the only new file under .changeset/.
-          git add Cargo.lock .changeset/
-          git commit -m "$title"
-          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${branch}"
-          if [ -z "$existing" ]; then
-            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
-              --title "$title" --body-file "$RUNNER_TEMP/rustsec/body.md"
+          # A green run would hide the fix that waits. Fail, so that the notice reaches a person.
+          if [ "$owned" = false ]; then
+            echo "::error::$branch has commits that rustsec-autofix.yml did not write, so the job did not push this fix. Merge the PR or delete the branch."
+            exit 1
+          fi
+          # The script writes a fragment only for a fixed advisory. A yank alone is no
+          # security fix, so it is internal and gets the no-changelog label instead.
+          if [ -n "$(git status --porcelain -- .changeset/)" ]; then
+            title="fix(deps): update crates for RustSec advisories"
+            fragment=true
           else
-            gh pr edit --repo "$GITHUB_REPOSITORY" "$existing" \
+            title="chore(deps): update yanked crates in the lockfile"
+            fragment=false
+          fi
+          git config user.name "lodger-ci[bot]"
+          git config user.email "$bot"
+          git checkout -B "$branch"
+          git add Cargo.lock
+          # The script's fragment is the only new file under .changeset/. Without one, the
+          # directory can be absent, and `git add` of a missing path fails.
+          if [ "$fragment" = true ]; then git add .changeset/; fi
+          git commit -m "$title"
+          # Each run makes a new commit, so its SHA changes even when the files do not. A
+          # push of the same tree would start a full CI run on the open PR for nothing.
+          if [ -n "$existing" ] && [ -n "$remote_head" ] && git diff --quiet "$remote_head" HEAD; then
+            echo "PR $existing already has this lockfile. Nothing to push."
+            exit 0
+          fi
+          git push --force-with-lease="$lease" "$remote" "HEAD:${branch}"
+          if [ -z "$existing" ]; then
+            url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+              --title "$title" --body-file "$RUNNER_TEMP/rustsec/body.md")"
+            pr="${url##*/}"
+          else
+            pr="$existing"
+            gh pr edit --repo "$GITHUB_REPOSITORY" "$pr" \
               --title "$title" --body-file "$RUNNER_TEMP/rustsec/body.md"
           fi
-      - name: Fail on advisories that need a manifest change
+          # An internal change gets the no-changelog label (AGENTS.md). A label failure must
+          # not stop the step, but it must show as an annotation.
+          if [ "$fragment" = true ]; then
+            gh pr edit --repo "$GITHUB_REPOSITORY" "$pr" --remove-label no-changelog ||
+              echo "::warning::could not remove the no-changelog label from PR $pr"
+          else
+            gh pr edit --repo "$GITHUB_REPOSITORY" "$pr" --add-label no-changelog ||
+              echo "::warning::could not add the no-changelog label to PR $pr"
+          fi
+          # Lockfile-only and semver-compatible, so it lands once every required check
+          # passes. Best effort: a failure leaves a manual merge. --match-head-commit:
+          # auto-merge only the commit that this job pushed.
+          if ! gh pr merge --repo "$GITHUB_REPOSITORY" "$pr" --auto --squash \
+            --match-head-commit "$(git rev-parse HEAD)"; then
+            echo "::warning::could not enable auto-merge on PR $pr. Merge it manually."
+          fi
+      - name: Fail on advisories or yanks still in the lockfile
+        # Report also when the PR step failed: a person must see this list.
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           remaining="$(jq -r '.remaining | join(", ")' "$RUNNER_TEMP/rustsec/summary.json")"
           if [ -n "$remaining" ]; then
-            echo "::error::not fixable from the lockfile, needs a Cargo.toml change: $remaining"
+            echo "::error::still in the lockfile after cargo update (needs a Cargo.toml change, no newer release is in range, or the update brought it in): $remaining"
             exit 1
           fi
