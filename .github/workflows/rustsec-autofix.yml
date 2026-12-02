@@ -1,7 +1,8 @@
 name: RustSec lockfile autofix
 
 # Every 6 hours: audit Cargo.lock against RustSec, and open a PR that updates each
-# vulnerable or yanked crate within its semver range (scripts/rustsec_autofix.py).
+# vulnerable, unsound, or yanked crate within its semver range
+# (scripts/rustsec_autofix.py).
 # deny.toml denies yanked crates, so a yank turns every PR red (sha2 0.11.2,
 # pin-project-lite 0.2.18). The short interval keeps that red time short.
 #
@@ -9,7 +10,8 @@ name: RustSec lockfile autofix
 # only the lockfile pins (rustls through tokio-rustls, RUSTSEC-2026-0346 to 0349) waits for
 # the weekly lockFileMaintenance, with `audit · deny` red on every PR until then.
 #
-# The PR does not auto-merge. A person merges it.
+# The PR auto-merges (squash) once every required check passes. It changes only the
+# lockfile, within the semver ranges, and the main ruleset needs no approval.
 #
 # An advisory that needs a Cargo.toml change is never forced. The run fails instead, so the
 # scheduled-run failure notice reaches a person.
@@ -152,6 +154,13 @@ jobs:
           else
             gh pr edit --repo "$GITHUB_REPOSITORY" "$pr" --add-label no-changelog ||
               echo "::warning::could not add the no-changelog label to PR $pr"
+          fi
+          # Lockfile-only and semver-compatible, so it lands once every required check
+          # passes. Best effort: a failure leaves a manual merge. --match-head-commit:
+          # auto-merge only the commit that this job pushed.
+          if ! gh pr merge --repo "$GITHUB_REPOSITORY" "$pr" --auto --squash \
+            --match-head-commit "$(git rev-parse HEAD)"; then
+            echo "::warning::could not enable auto-merge on PR $pr. Merge it manually."
           fi
       - name: Fail on advisories or yanks still in the lockfile
         # Report also when the PR step failed: a person must see this list.
