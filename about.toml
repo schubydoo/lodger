@@ -12,6 +12,8 @@ accepted = [
     "Zlib",
     "MPL-2.0",
     "CC0-1.0",
+    # deny.toml says LGPL-2.1-only through clarify entries. cargo-about does not read
+    # them: it sees the identifier that virt and virt-sys declare, so it needs LGPL-2.1.
     "LGPL-2.1",
 ]
 # Only what is linked into the binary: test-only and build-time crates do not
