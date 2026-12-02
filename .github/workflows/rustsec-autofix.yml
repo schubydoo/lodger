@@ -77,7 +77,9 @@ jobs:
           # commit that a person added, for example the manifest fix that a failed run asks
           # for. Leave the branch alone unless every non-merge commit is the bot's.
           owned=true
+          remote_head=""
           if git fetch -q "$remote" "$branch" 2>/dev/null; then
+            remote_head="$(git rev-parse FETCH_HEAD)"
             if git log --no-merges --format=%ae "HEAD..FETCH_HEAD" | grep -qvxF "$bot"; then
               owned=false
               echo "::warning::$branch has commits that rustsec-autofix.yml did not write. The job leaves it alone."
@@ -110,6 +112,12 @@ jobs:
           # directory can be absent, and `git add` of a missing path fails.
           if [ "$fragment" = true ]; then git add .changeset/; fi
           git commit -m "$title"
+          # Each run makes a new commit, so its SHA changes even when the files do not. A
+          # push of the same tree would start a full CI run on the open PR for nothing.
+          if [ -n "$existing" ] && [ -n "$remote_head" ] && git diff --quiet "$remote_head" HEAD; then
+            echo "PR $existing already has this lockfile. Nothing to push."
+            exit 0
+          fi
           git push --force "$remote" "HEAD:${branch}"
           if [ -z "$existing" ]; then
             url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
@@ -120,12 +128,14 @@ jobs:
             gh pr edit --repo "$GITHUB_REPOSITORY" "$pr" \
               --title "$title" --body-file "$RUNNER_TEMP/rustsec/body.md"
           fi
-          # The changeset check wants a fragment or the label. A label failure must not stop
-          # the step, because the next step must still report what remains.
+          # An internal change gets the no-changelog label (AGENTS.md). A label failure must
+          # not stop the step, but it must show as an annotation.
           if [ "$fragment" = true ]; then
-            gh pr edit --repo "$GITHUB_REPOSITORY" "$pr" --remove-label no-changelog || true
+            gh pr edit --repo "$GITHUB_REPOSITORY" "$pr" --remove-label no-changelog ||
+              echo "::warning::could not remove the no-changelog label from PR $pr"
           else
-            gh pr edit --repo "$GITHUB_REPOSITORY" "$pr" --add-label no-changelog || true
+            gh pr edit --repo "$GITHUB_REPOSITORY" "$pr" --add-label no-changelog ||
+              echo "::warning::could not add the no-changelog label to PR $pr"
           fi
       - name: Fail on advisories or yanks still in the lockfile
         # Report also when the PR step failed: a person must see this list.
