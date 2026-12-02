@@ -22,7 +22,7 @@ skip = [
     { crate = "getrandom:>=0.3, <0.4", reason = "rand 0.9, through tungstenite 0.29 (axum 0.8)" },
     { crate = "r-efi:<6", reason = "getrandom 0.3, through tungstenite 0.29 (axum 0.8)" },
     { crate = "rand_core:<0.10", reason = "rand 0.9, through tungstenite 0.29 (axum 0.8)" },
-    { crate = "syn:<3", reason = "der_derive 0.8 and rust-embed-impl 8" },
+    { crate = "syn:<3", reason = "proc-macro crates that still use syn 2" },
     { crate = "windows-sys:<0.61", reason = "ring 0.17" },
 ]
 
