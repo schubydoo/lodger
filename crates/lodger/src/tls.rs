@@ -40,7 +40,11 @@ pub fn server_config(files: &TlsFiles) -> Result<Arc<ServerConfig>, String> {
     let chain = read_chain(&files.cert)?;
     let key = PrivateKeyDer::from_pem_file(&files.key)
         .map_err(|e| format!("cannot read the TLS key {}: {e}", files.key.display()))?;
-    let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    // rustls 0.23.48 deprecates the ring provider, because ring has no
+    // post-quantum key exchange. Lodger keeps ring for now.
+    #[allow(deprecated)]
+    let provider = ring::default_provider();
+    let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("cannot set up TLS: {e}"))?
         .with_no_client_auth()
@@ -289,13 +293,13 @@ mod tests {
         roots
             .add(CertificateDer::from_pem_slice(pair.cert_pem.as_bytes()).unwrap())
             .unwrap();
-        let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        #[allow(deprecated)] // the ring provider, see server_config
+        let provider = rustls::crypto::ring::default_provider();
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let (mut ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let peer = std::thread::spawn(move || {
             let mut conn = ServerConnection::new(server).unwrap();
