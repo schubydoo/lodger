@@ -3,7 +3,7 @@
 # source and the build script. The fuzz crate depends only on lodger-core,
 # which has no system dependency, so the image needs no libvirt headers.
 # https://google.github.io/clusterfuzzlite/build-integration/rust/
-FROM gcr.io/oss-fuzz-base/base-builder-rust@sha256:7fc5f87fad79a719bbc25b759cfb0db7a36b0c0425918cd084c8c854c528e07f
+FROM gcr.io/oss-fuzz-base/base-builder-rust@sha256:5c525c956402dbbef44910f1c8a48e44927ef949048fc03070bc8346e76e3e0c
 
 COPY . $SRC/lodger
 WORKDIR $SRC/lodger
