@@ -58,7 +58,7 @@
 		"shadcn-svelte": "1.8.2",
 		"spdx-expression-validate": "2.0.0",
 		"spdx-satisfies": "6.0.1",
-		"svelte": "5.60.0",
+		"svelte": "5.60.2",
 		"svelte-check": "4.7.9",
 		"tailwind-variants": "4.1.0",
 		"tailwindcss": "4.3.5",
