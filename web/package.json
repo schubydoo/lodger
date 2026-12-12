@@ -38,7 +38,7 @@
 		"@sveltejs/vite-plugin-svelte": "7.3.3",
 		"@tabler/icons-svelte": "3.55.0",
 		"@tailwindcss/vite": "4.3.5",
-		"@tanstack/svelte-query": "6.4.7",
+		"@tanstack/svelte-query": "6.4.8",
 		"@testing-library/jest-dom": "8.0.0",
 		"@testing-library/svelte": "5.4.2",
 		"@testing-library/user-event": "14.6.14",
