@@ -18,8 +18,8 @@ cd "$repo"
 # field of web/package.json. Renovate bumps that version, and its postUpgradeTask
 # `python3 scripts/check_binary_dep_pins.py --fix` rewrites these from the digests
 # that GitHub publishes for the release assets.
-PNPM_SHA256_X64=1b27412c9d86763b5722a6e563c34f894e9ddcfa8f613d8778a476633b4e4402
-PNPM_SHA256_ARM64=321767eb7939c3d09577fed77d1c0c1b0802b690000f301382ea0b9297e01c2e
+PNPM_SHA256_X64=6b0aafd6ce9018203dc8121818f011f74a822dbc55c172f96061f67f9e0d2e0a
+PNPM_SHA256_ARM64=793a9f711e7fad7d13e2feacf2c561a18c86804d86e2cebc35a0d6f036733f8a
 
 info() { printf '[info] %s\n' "$*"; }
 die() { printf '[fail] %s\n' "$*" >&2; exit 1; }
